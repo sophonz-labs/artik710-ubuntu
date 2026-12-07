@@ -43,6 +43,7 @@ All development and testing happened on one board, hardware revision 6. The tabl
 | HDMI | driver loads | reports "disconnected" without a monitor; no monitor was available, so no picture was seen |
 | GPU (Mali-400, lima) | works | off-screen rendering with Mesa |
 | Sound over HDMI | card plays | plays at the right speed; not heard through a monitor |
+| MIDI (ALSA sequencer, `snd-hrtimer`) | untested | the modules are built since 0.1.2; not loaded on the board |
 | Analog audio (ALC5658 codec) | untested | the codec does not answer on the test board, under the stock kernel either |
 | CPU frequency scaling | works | 400 to 1400 MHz, as in the stock system; every frequency passes a load that checks its results, at the voltages of the stock system; the CPUs slow down at 80 C |
 
