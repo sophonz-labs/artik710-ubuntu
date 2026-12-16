@@ -33,10 +33,18 @@ index 22866b49be37..124c80f0a9fd 100644
  	/*
  	 * Default values for VMSA control registers. These will be adjusted
 diff --git a/drivers/clocksource/samsung_pwm_timer.c b/drivers/clocksource/samsung_pwm_timer.c
-index 3f1a585d1ae9..76d13b54bfed 100644
+index 3f1a585d1ae9..f47b215a17c2 100644
 --- a/drivers/clocksource/samsung_pwm_timer.c
 +++ b/drivers/clocksource/samsung_pwm_timer.c
-@@ -19,6 +19,8 @@
+@@ -11,6 +11,7 @@
+ #include <linux/err.h>
+ #include <linux/clk.h>
+ #include <linux/clockchips.h>
++#include <linux/cpu.h>
+ #include <linux/list.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -19,6 +20,8 @@
  #include <linux/platform_device.h>
  #include <linux/slab.h>
  #include <linux/sched_clock.h>
@@ -45,7 +53,187 @@ index 3f1a585d1ae9..76d13b54bfed 100644
  
  #include <clocksource/samsung_pwm.h>
  #if defined(CONFIG_ARM64) && defined(CONFIG_ARCH_NEXELL)
-@@ -345,6 +347,21 @@ static u64 notrace samsung_read_sched_clock(void)
+@@ -260,7 +263,178 @@ static irqreturn_t samsung_clock_event_isr(int irq, void *dev_id)
+ 	return IRQ_HANDLED;
+ }
+ 
+-static void __init samsung_clockevent_init(void)
++#if defined(CONFIG_ARM64) && defined(CONFIG_ARCH_NEXELL)
++/*
++ * S5P6818: the timers of the CPUs do not work (their counter stands still and
++ * their interrupts are not delivered), and a kernel whose CPUs have no clock
++ * event device of their own stays at the resolution of the tick. So every CPU
++ * gets a one-shot device here, and all of them share the event channel: it
++ * counts to the earliest expiry, and its handler tells the CPUs that are due
++ * with the timer IPI. Times are those of sched_clock(), which is the clock
++ * source channel extended to 64 bits.
++ */
++struct nx_cpu_evt {
++	struct clock_event_device evt;
++	u64 expires;			/* U64_MAX: nothing to wait for */
++};
++
++static DEFINE_PER_CPU(struct nx_cpu_evt, nx_cpu_evt);
++static DEFINE_RAW_SPINLOCK(nx_evt_lock);	/* expiries and the channel */
++static u64 nx_hw_expires = U64_MAX;		/* what the channel counts to */
++static unsigned long nx_evt_rate;
++
++/* Called with nx_evt_lock held. fired: the channel has stopped. */
++static void nx_evt_program(u64 now, bool fired)
++{
++	u64 next = U64_MAX, cycles = 1;
++	int cpu;
++
++	for_each_possible_cpu(cpu)
++		next = min(next, per_cpu(nx_cpu_evt, cpu).expires);
++
++	/*
++	 * It fires early enough as it is; the handler programs the rest. Not
++	 * if it should have fired a while ago: were that interrupt lost, no
++	 * expiry would ever be earlier and all timers would stand still.
++	 */
++	if (!fired && next >= nx_hw_expires &&
++	    (nx_hw_expires > now || now - nx_hw_expires < NSEC_PER_MSEC))
++		return;
++
++	nx_hw_expires = next;
++	if (next == U64_MAX) {
++		samsung_time_stop(pwm.event_id);
++		return;
++	}
++
++	/* Rounded up: an interrupt before the expiry would find nothing due. */
++	if (next > now)
++		cycles = mul_u64_u32_div(next - now, nx_evt_rate,
++					 NSEC_PER_SEC) + 1;
++	/* Further away than the counter reaches: it fires for nothing once. */
++	cycles = min_t(u64, cycles, pwm.tcnt_max);
++	samsung_time_setup(pwm.event_id, cycles);
++	samsung_time_start(pwm.event_id, false);
++}
++
++static int nx_evt_set_next_event(unsigned long cycles,
++				 struct clock_event_device *evt)
++{
++	struct nx_cpu_evt *ce = container_of(evt, struct nx_cpu_evt, evt);
++	unsigned long flags;
++	u64 now;
++
++	raw_spin_lock_irqsave(&nx_evt_lock, flags);
++	now = sched_clock();
++	ce->expires = now + mul_u64_u32_div(cycles, NSEC_PER_SEC, nx_evt_rate);
++	nx_evt_program(now, false);
++	raw_spin_unlock_irqrestore(&nx_evt_lock, flags);
++
++	return 0;
++}
++
++static int nx_evt_shutdown(struct clock_event_device *evt)
++{
++	struct nx_cpu_evt *ce = container_of(evt, struct nx_cpu_evt, evt);
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&nx_evt_lock, flags);
++	ce->expires = U64_MAX;
++	raw_spin_unlock_irqrestore(&nx_evt_lock, flags);
++
++	return 0;
++}
++
++static irqreturn_t nx_evt_isr(int irq, void *dev_id)
++{
++	static struct cpumask due;	/* one handler of this interrupt at a time */
++	u32 mask = 1 << pwm.event_id;
++	struct nx_cpu_evt *ce;
++	bool mine;
++	u64 now;
++	int cpu;
++
++	raw_spin_lock(&nx_evt_lock);
++	writel(mask | (mask << 5), pwm.base + REG_TINT_CSTAT);
++	now = sched_clock();
++	cpumask_clear(&due);
++	for_each_possible_cpu(cpu) {
++		ce = &per_cpu(nx_cpu_evt, cpu);
++		if (ce->expires <= now) {
++			ce->expires = U64_MAX;
++			cpumask_set_cpu(cpu, &due);
++		}
++	}
++	nx_evt_program(now, true);
++	raw_spin_unlock(&nx_evt_lock);
++
++	/* Outside the lock: the handlers program their next event. */
++	mine = cpumask_test_and_clear_cpu(smp_processor_id(), &due);
++	if (!cpumask_empty(&due))
++		tick_broadcast(&due);
++	if (mine) {
++		ce = this_cpu_ptr(&nx_cpu_evt);
++		ce->evt.event_handler(&ce->evt);
++	}
++
++	return IRQ_HANDLED;
++}
++
++static void nx_evt_resume(struct clock_event_device *evt)
++{
++	unsigned long flags;
++
++	samsung_clockevent_resume(evt);
++	/* The channel may have been reset, or its interrupt just cleared. */
++	raw_spin_lock_irqsave(&nx_evt_lock, flags);
++	nx_hw_expires = U64_MAX;
++	raw_spin_unlock_irqrestore(&nx_evt_lock, flags);
++}
++
++static int nx_evt_starting_cpu(unsigned int cpu)
++{
++	struct clock_event_device *evt = &per_cpu_ptr(&nx_cpu_evt, cpu)->evt;
++
++	evt->name = "nexell_cpu_timer";
++	evt->features = CLOCK_EVT_FEAT_ONESHOT | CLOCK_EVT_FEAT_PERCPU;
++	evt->rating = 400;
++	evt->cpumask = cpumask_of(cpu);
++	evt->set_next_event = nx_evt_set_next_event;
++	evt->set_state_shutdown = nx_evt_shutdown;
++	evt->set_state_oneshot_stopped = nx_evt_shutdown;
++	evt->tick_resume = nx_evt_shutdown;
++	evt->resume = nx_evt_resume;
++	/* 5 us at least: the lock, the channel and the IPI take about that */
++	clockevents_config_and_register(evt, nx_evt_rate, 500, pwm.tcnt_max);
++
++	return 0;
++}
++
++/* After samsung_clocksource_init(): the devices need sched_clock(). */
++static void __init nx_clockevent_init(void)
++{
++	u32 mask = 1 << pwm.event_id;
++	int cpu;
++
++	samsung_timer_set_prescale(pwm.event_id, pwm.tscaler_div);
++	samsung_timer_set_divisor(pwm.event_id, pwm.tdiv);
++	nx_evt_rate = clk_get_rate(pwm.timerclk) / (pwm.tscaler_div * pwm.tdiv);
++
++	for_each_possible_cpu(cpu)
++		per_cpu(nx_cpu_evt, cpu).expires = U64_MAX;
++
++	if (request_irq(pwm.irq[pwm.event_id], nx_evt_isr,
++			IRQF_TIMER | IRQF_IRQPOLL, "nexell_cpu_timer", NULL))
++		pr_err("nexell_cpu_timer: request_irq() failed\n");
++	writel(mask | (mask << 5), pwm.base + REG_TINT_CSTAT);
++
++	cpuhp_setup_state(CPUHP_AP_NEXELL_TIMER_STARTING,
++			  "clockevents/nexell:starting",
++			  nx_evt_starting_cpu, NULL);
++}
++#endif
++
++static void __init __maybe_unused samsung_clockevent_init(void)
+ {
+ 	unsigned long pclk;
+ 	unsigned long clock_rate;
+@@ -345,6 +519,21 @@ static u64 notrace samsung_read_sched_clock(void)
  	return samsung_clocksource_read(NULL);
  }
  
@@ -67,7 +255,7 @@ index 3f1a585d1ae9..76d13b54bfed 100644
  static int __init samsung_clocksource_init(void)
  {
  	unsigned long pclk;
-@@ -374,11 +391,9 @@ static int __init samsung_clocksource_init(void)
+@@ -374,11 +563,9 @@ static int __init samsung_clocksource_init(void)
  	 * design (never enabled by firmware; CNTVCT_EL0 reads 0), so arm64's
  	 * get_cycles()/__delay()/udelay() - which read arch_timer_read_counter -
  	 * would hang. Redirect that pointer to this PWM clocksource, mirroring the
@@ -81,3 +269,31 @@ index 3f1a585d1ae9..76d13b54bfed 100644
  #endif
  
  	samsung_clocksource.mask = CLOCKSOURCE_MASK(pwm.variant.bits);
+@@ -424,9 +611,15 @@ static int __init _samsung_pwm_clocksource_init(void)
+ 	pwm.event_id = channel;
+ 
+ 	samsung_timer_resources();
++#if defined(CONFIG_ARM64) && defined(CONFIG_ARCH_NEXELL)
++	channel = samsung_clocksource_init();
++	nx_clockevent_init();
++	return channel;
++#else
+ 	samsung_clockevent_init();
+ 
+ 	return samsung_clocksource_init();
++#endif
+ }
+ 
+ void __init samsung_pwm_clocksource_init(void __iomem *base,
+diff --git a/include/linux/cpuhotplug.h b/include/linux/cpuhotplug.h
+index 0fb3a2a62eb0..285b3c33db85 100644
+--- a/include/linux/cpuhotplug.h
++++ b/include/linux/cpuhotplug.h
+@@ -159,6 +159,7 @@ enum cpuhp_state {
+ 	CPUHP_AP_PERF_RISCV_STARTING,
+ 	CPUHP_AP_ARM_L2X0_STARTING,
+ 	CPUHP_AP_EXYNOS4_MCT_TIMER_STARTING,
++	CPUHP_AP_NEXELL_TIMER_STARTING,
+ 	CPUHP_AP_ARM_ARCH_TIMER_STARTING,
+ 	CPUHP_AP_ARM_ARCH_TIMER_EVTSTRM_STARTING,
+ 	CPUHP_AP_ARM_GLOBAL_TIMER_STARTING,
