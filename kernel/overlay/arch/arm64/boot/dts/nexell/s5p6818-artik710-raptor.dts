@@ -60,6 +60,24 @@
 	};
 
 	/*
+	 * The kernel log of the boot before, in /sys/fs/pstore after a reset
+	 * that kept the memory powered (watchdog, panic). In the middle of the
+	 * memory: U-Boot uses its start and, from 0x79000000, its end.
+	 */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		ramoops@60000000 {
+			compatible = "ramoops";
+			reg = <0x0 0x60000000 0x0 0x100000>;
+			record-size = <0x20000>;
+			console-size = <0x80000>;
+		};
+	};
+
+	/*
 	 * The CPU frequencies and voltages of the stock kernel. A chip has a
 	 * level from 0 to 4 in its fuses, and the higher the level, the less
 	 * voltage it needs: opp-microvolt is for level 0, opp-microvolt-asvN
